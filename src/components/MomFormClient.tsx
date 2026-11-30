@@ -61,13 +61,103 @@ function getTodayDayName(): string {
   return new Date().toLocaleDateString("en-US", { weekday: "long" });
 }
 
-function fileToDataUrl(file: File): Promise<string> {
+const IMAGE_EXT_REGEX = /\.(jpe?g|png|webp|heic|heif|gif|bmp)$/i;
+const MAX_RAW_IMAGE_BYTES = 25 * 1024 * 1024;
+const MAX_IMAGE_DIMENSION = 1600;
+const JPEG_QUALITY = 0.82;
+
+function isImageFile(file: File): boolean {
+  if (file.type && file.type.startsWith("image/")) return true;
+  // Many Android/Samsung browsers omit file.type when selecting from Gallery
+  return IMAGE_EXT_REGEX.test(file.name);
+}
+
+function loadImageElement(file: File): Promise<HTMLImageElement> {
   return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onload = () => resolve(String(reader.result));
-    reader.onerror = () => reject(new Error("Failed to read image file"));
-    reader.readAsDataURL(file);
+    const objectUrl = URL.createObjectURL(file);
+    const img = new Image();
+    img.onload = () => {
+      URL.revokeObjectURL(objectUrl);
+      resolve(img);
+    };
+    img.onerror = () => {
+      URL.revokeObjectURL(objectUrl);
+      reject(new Error("Browser could not decode this image format."));
+    };
+    img.src = objectUrl;
   });
+}
+
+async function normalizeImageForPdf(
+  file: File
+): Promise<{ file: File; dataUrl: string }> {
+  let width = 0;
+  let height = 0;
+  let source: ImageBitmap | HTMLImageElement;
+  let bitmap: ImageBitmap | null = null;
+
+  try {
+    if (typeof createImageBitmap === "function") {
+      try {
+        bitmap = await createImageBitmap(file);
+        width = bitmap.width;
+        height = bitmap.height;
+        source = bitmap;
+      } catch {
+        source = await loadImageElement(file);
+        width = source.naturalWidth;
+        height = source.naturalHeight;
+      }
+    } else {
+      source = await loadImageElement(file);
+      width = source.naturalWidth;
+      height = source.naturalHeight;
+    }
+
+    if (!width || !height) {
+      throw new Error("Image dimensions are invalid.");
+    }
+
+    const scale = Math.min(1, MAX_IMAGE_DIMENSION / Math.max(width, height));
+    const targetW = Math.max(1, Math.round(width * scale));
+    const targetH = Math.max(1, Math.round(height * scale));
+
+    const canvas = document.createElement("canvas");
+    canvas.width = targetW;
+    canvas.height = targetH;
+    const ctx = canvas.getContext("2d");
+    if (!ctx) {
+      throw new Error("Could not initialize image processor.");
+    }
+
+    // Fill white background so transparent PNGs convert cleanly to JPEG
+    ctx.fillStyle = "#ffffff";
+    ctx.fillRect(0, 0, targetW, targetH);
+    ctx.drawImage(source, 0, 0, targetW, targetH);
+
+    const dataUrl = canvas.toDataURL("image/jpeg", JPEG_QUALITY);
+    const blob = await new Promise<Blob>((resolve, reject) => {
+      canvas.toBlob(
+        (b) => (b ? resolve(b) : reject(new Error("Failed to compress image."))),
+        "image/jpeg",
+        JPEG_QUALITY
+      );
+    });
+
+    const baseName = file.name.replace(/\.[^.]+$/, "") || "documentation";
+    const normalizedFile = new File([blob], `${baseName}.jpg`, {
+      type: "image/jpeg",
+      lastModified: Date.now(),
+    });
+
+    return { file: normalizedFile, dataUrl };
+  } catch {
+    throw new Error(
+      "Could not process this image on your device. Please save or share the photo as JPG or PNG and try again."
+    );
+  } finally {
+    bitmap?.close();
+  }
 }
 
 export function MomFormClient() {
@@ -85,6 +175,7 @@ export function MomFormClient() {
 
   const [docFile, setDocFile] = useState<File | null>(null);
   const [docDataUrl, setDocDataUrl] = useState<string | null>(null);
+  const [processingDoc, setProcessingDoc] = useState(false);
 
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
@@ -271,21 +362,37 @@ export function MomFormClient() {
   const handleDocumentationChange = async (
     e: React.ChangeEvent<HTMLInputElement>
   ) => {
-    const file = e.target.files?.[0];
+    const input = e.target;
+    const file = input.files?.[0];
     if (!file) return;
-    if (!file.type.startsWith("image/")) {
-      setErrorMsg("Documentation must be an image file (PNG, JPG, or WEBP).");
+
+    if (!isImageFile(file)) {
+      setErrorMsg("Documentation must be an image file (JPG, PNG, WEBP, or HEIC).");
+      input.value = "";
       return;
     }
-    if (file.size > 10 * 1024 * 1024) {
-      setErrorMsg("Documentation image must be 10 MB or smaller.");
+    if (file.size > MAX_RAW_IMAGE_BYTES) {
+      setErrorMsg("Image file is too large (max 25 MB).");
+      input.value = "";
       return;
     }
+
     setErrorMsg(null);
-    setDocFile(file);
-    const dataUrl = await fileToDataUrl(file);
-    setDocDataUrl(dataUrl);
-    setFieldValue("documentation", file.name);
+    setProcessingDoc(true);
+    try {
+      const { file: normalizedFile, dataUrl } = await normalizeImageForPdf(file);
+      setDocFile(normalizedFile);
+      setDocDataUrl(dataUrl);
+      setFieldValue("documentation", normalizedFile.name);
+    } catch (err) {
+      setErrorMsg(
+        err instanceof Error ? err.message : "Failed to load selected image."
+      );
+    } finally {
+      setProcessingDoc(false);
+      // Reset input so re-selecting the same photo triggers onChange
+      input.value = "";
+    }
   };
 
   const activeFields = useMemo(
@@ -592,16 +699,25 @@ export function MomFormClient() {
         return (
           <div className="space-y-3">
             <label className="flex cursor-pointer flex-col items-center justify-center rounded-xl border-2 border-dashed border-slate-300 bg-slate-50/70 px-4 py-6 text-center transition hover:border-[#1e3a5f] hover:bg-slate-100/60">
-              <FileUp className="mb-2 h-7 w-7 text-[#1e3a5f]" />
+              {processingDoc ? (
+                <Loader2 className="mb-2 h-7 w-7 animate-spin text-[#1e3a5f]" />
+              ) : (
+                <FileUp className="mb-2 h-7 w-7 text-[#1e3a5f]" />
+              )}
               <span className="text-sm font-medium text-slate-700">
-                {docFile ? docFile.name : "Click to upload exam photo"}
+                {processingDoc
+                  ? "Optimizing photo for PDF..."
+                  : docFile
+                  ? docFile.name
+                  : "Click to upload exam photo"}
               </span>
               <span className="mt-1 text-xs text-slate-500">
-                PNG, JPG, or WEBP up to 10 MB — embedded directly into the PDF
+                Phone photos (JPG, PNG, WEBP, HEIC) are automatically resized and converted to JPEG for PDF compatibility
               </span>
               <input
                 type="file"
-                accept="image/png,image/jpeg,image/webp"
+                accept="image/*"
+                disabled={processingDoc}
                 onChange={handleDocumentationChange}
                 className="hidden"
               />
