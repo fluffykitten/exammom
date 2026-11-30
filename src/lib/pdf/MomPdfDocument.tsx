@@ -260,8 +260,8 @@ const styles = StyleSheet.create({
     backgroundColor: "#f8fafc",
   },
   docImage: {
-    maxWidth: 480,
-    maxHeight: 210,
+    width: 480,
+    height: 210,
     objectFit: "contain",
   },
   signatureSection: {

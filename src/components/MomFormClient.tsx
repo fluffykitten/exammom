@@ -63,7 +63,7 @@ function getTodayDayName(): string {
 
 const IMAGE_EXT_REGEX = /\.(jpe?g|png|webp|heic|heif|gif|bmp)$/i;
 const MAX_RAW_IMAGE_BYTES = 25 * 1024 * 1024;
-const MAX_IMAGE_DIMENSION = 1600;
+const MAX_IMAGE_DIMENSION = 1400;
 const JPEG_QUALITY = 0.82;
 
 function isImageFile(file: File): boolean {
@@ -72,16 +72,22 @@ function isImageFile(file: File): boolean {
   return IMAGE_EXT_REGEX.test(file.name);
 }
 
-function loadImageElement(file: File): Promise<HTMLImageElement> {
+function loadImageElement(
+  objectUrl: string
+): Promise<HTMLImageElement> {
   return new Promise((resolve, reject) => {
-    const objectUrl = URL.createObjectURL(file);
     const img = new Image();
-    img.onload = () => {
-      URL.revokeObjectURL(objectUrl);
+    img.onload = async () => {
+      try {
+        if (typeof img.decode === "function") {
+          await img.decode();
+        }
+      } catch {
+        // Ignore decode() rejection when onload already succeeded
+      }
       resolve(img);
     };
     img.onerror = () => {
-      URL.revokeObjectURL(objectUrl);
       reject(new Error("Browser could not decode this image format."));
     };
     img.src = objectUrl;
@@ -91,28 +97,12 @@ function loadImageElement(file: File): Promise<HTMLImageElement> {
 async function normalizeImageForPdf(
   file: File
 ): Promise<{ file: File; dataUrl: string }> {
-  let width = 0;
-  let height = 0;
-  let source: ImageBitmap | HTMLImageElement;
-  let bitmap: ImageBitmap | null = null;
-
+  const objectUrl = URL.createObjectURL(file);
   try {
-    if (typeof createImageBitmap === "function") {
-      try {
-        bitmap = await createImageBitmap(file);
-        width = bitmap.width;
-        height = bitmap.height;
-        source = bitmap;
-      } catch {
-        source = await loadImageElement(file);
-        width = source.naturalWidth;
-        height = source.naturalHeight;
-      }
-    } else {
-      source = await loadImageElement(file);
-      width = source.naturalWidth;
-      height = source.naturalHeight;
-    }
+    // Use HTMLImageElement directly instead of createImageBitmap to avoid iOS Safari blank-canvas bugs
+    const img = await loadImageElement(objectUrl);
+    const width = img.naturalWidth;
+    const height = img.naturalHeight;
 
     if (!width || !height) {
       throw new Error("Image dimensions are invalid.");
@@ -133,7 +123,7 @@ async function normalizeImageForPdf(
     // Fill white background so transparent PNGs convert cleanly to JPEG
     ctx.fillStyle = "#ffffff";
     ctx.fillRect(0, 0, targetW, targetH);
-    ctx.drawImage(source, 0, 0, targetW, targetH);
+    ctx.drawImage(img, 0, 0, targetW, targetH);
 
     const dataUrl = canvas.toDataURL("image/jpeg", JPEG_QUALITY);
     const blob = await new Promise<Blob>((resolve, reject) => {
@@ -156,7 +146,7 @@ async function normalizeImageForPdf(
       "Could not process this image on your device. Please save or share the photo as JPG or PNG and try again."
     );
   } finally {
-    bitmap?.close();
+    URL.revokeObjectURL(objectUrl);
   }
 }
 
